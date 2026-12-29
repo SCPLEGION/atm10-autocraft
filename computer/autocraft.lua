@@ -21,6 +21,8 @@ end
 
 local stock, labels, craftable = {}, {}, {}
 local patterns, patternsAt = {}, nil
+local toolNames = {}         -- ingredients that come back after a craft
+local toolTags = {}          -- tag of such an ingredient -> items seen with it (they can replace each other)
 local cpus, busy = {}, {}   -- busy[name] = amount being crafted right now
 local pending = {}          -- jobs we asked for: id -> { name, job, at }
 local state = {}            -- per item: { text, colour, missing, retry, wait }
@@ -38,6 +40,34 @@ local function short(n)
 end
 
 -- reading the network ---------------------------------------------------------
+-- The bridge does not tell that a pattern allows substitutes, so a Master Infusion Crystal used in
+-- place of the ordinary one is found by a tag from the item's own mod (mysticalagriculture:infusion_crystals).
+local function ownTags(item)
+  local list, mod = {}, item.name:match("^[^:]+")
+  for tag in pairs(item.tags or {}) do
+    if type(tag) == "string" and tag:match("([^/:]+):[^:]*$") == mod then list[#list + 1] = tag end
+  end
+  return list
+end
+
+local function noteTool(item)
+  for _, tag in ipairs(ownTags(item)) do
+    local seen = toolTags[tag]
+    if seen and not seen[item.name] then
+      seen[item.name], seen[#seen + 1], toolNames[item.name] = true, item.name, true
+    end
+  end
+end
+
+local function namesOf(input)
+  if not input.tags or #input.tags == 0 then return input.names end
+  local names, have = {}, {}
+  local function add(list) for _, name in ipairs(list or {}) do if not have[name] then have[name] = true names[#names + 1] = name end end end
+  add(input.names)
+  for _, tag in ipairs(input.tags) do add(toolTags[tag]) end
+  return names
+end
+
 local function readPatterns(me)
   local list = {}
   for _, p in ipairs(me.getPatterns()) do
@@ -48,10 +78,13 @@ local function readPatterns(me)
         local first = input.primaryInput or {}
         local names = { first.name }
         for _, other in ipairs(input.possibleInputs or {}) do names[#names + 1] = other.name end
-        entry.inputs[#entry.inputs + 1] = {
-          names = names, need = (input.multiplier or 1) * (first.count or 1),
-          kept = input.remaining and input.remaining.name == first.name,
-        }
+        local kept = input.remaining and input.remaining.name == first.name
+        local tags = kept and ownTags(first) or nil
+        if kept then
+          for _, name in ipairs(names) do toolNames[name] = true end
+          for _, tag in ipairs(tags) do toolTags[tag] = toolTags[tag] or {} end
+        end
+        entry.inputs[#entry.inputs + 1] = { names = names, need = (input.multiplier or 1) * (first.count or 1), kept = kept, tags = tags }
       end
       list[out.name] = list[out.name] or {}
       table.insert(list[out.name], entry)
@@ -65,6 +98,7 @@ local function readStock(me)
   local function add(list)
     for _, item in ipairs(list or {}) do
       new[item.name] = (new[item.name] or 0) + (item.count or 0)
+      if item.tags then noteTool(item) end
       labels[item.name] = (item.displayName or item.name):gsub("^%[(.*)%]$", "%1")
       if item.isCraftable then can[item.name] = true end
     end
@@ -91,16 +125,24 @@ local function readCpus(me)
   end
 end
 
+-- Things a craft needs but gives back (infusion crystals). Every job holds one of them until it ends.
+local function toolsInUse()
+  local used = {}
+  for _, p in pairs(pending) do for name in pairs(p.tools or {}) do used[name] = true end end
+  return used
+end
+
 -- planning ----------------------------------------------------------------------
 -- Works out what a craft would use, so that reserves hold and missing items are
 -- known before asking AE2. AE2 makes the real plan, this one is an estimate.
 local function fork(plan)
-  return { stock = setmetatable({}, { __index = plan.stock }), missing = {}, steps = plan.steps }
+  return { stock = setmetatable({}, { __index = plan.stock }), missing = {}, steps = plan.steps, runs = 0 }
 end
 
 local function merge(plan, part)
   for name, n in pairs(part.stock) do plan.stock[name] = n end
   for name, n in pairs(part.missing) do plan.missing[name] = (plan.missing[name] or 0) + n end
+  plan.runs = plan.runs + part.runs
 end
 
 local obtain
@@ -119,17 +161,24 @@ local function craft(plan, name, amount, path)
     local runs = math.ceil(amount / pattern.count)
     for _, input in ipairs(pattern.inputs) do
       local need = input.kept and input.need or input.need * runs
-      local pick
-      for _, option in ipairs(input.names) do
+      local pick, inUse
+      local names = namesOf(input)
+      for _, option in ipairs(names) do
+        if input.kept and plan.steps.busyTools[option] then inUse = option end
+      end
+      for _, option in ipairs(names) do
         if (part.stock[option] or 0) - (cfg.reserves[option] or 0) >= need then pick = option break end
       end
       if not pick then
-        for _, option in ipairs(input.names) do
+        for _, option in ipairs(names) do
           if patterns[option] and not path[option] then pick = option break end
         end
       end
       pick = pick or input.names[1]
-      if pick and not obtain(part, pick, need, path) then ok = false
+      if inUse and (part.stock[pick] or 0) < need then -- wait for it, do not make another one
+        part.missing[inUse] = need
+        ok = false
+      elseif pick and not obtain(part, pick, need, path) then ok = false
       elseif pick and input.kept then
         part.stock[pick] = (part.stock[pick] or 0) + need
         plan.steps.kept[pick] = math.max(plan.steps.kept[pick] or 0, need)
@@ -137,6 +186,7 @@ local function craft(plan, name, amount, path)
     end
     if ok then
       part.stock[name] = (part.stock[name] or 0) + runs * pattern.count - amount
+      part.runs = part.runs + runs
       merge(plan, part)
       path[name] = nil
       return true
@@ -164,7 +214,7 @@ function obtain(plan, name, amount, path)
 end
 
 local function simulate(from, name, amount)
-  local plan = { stock = setmetatable({}, { __index = from }), missing = {}, steps = { n = 0, kept = {} } }
+  local plan = { stock = setmetatable({}, { __index = from }), missing = {}, runs = 0, steps = { n = 0, kept = {}, busyTools = toolsInUse() } }
   return craft(plan, name, amount, {}), plan
 end
 
@@ -258,6 +308,19 @@ local function affordable(left, name, want)
     ok, plan = simulate(left, name, want)
   end
   return ok and want or nil, plan, missing
+end
+
+local TOOL_RUNS = 600 -- crafts in one job that holds a tool, about a minute
+
+-- Jobs that need the same tool can only run side by side while there are copies of it. Even pieces for
+-- as many jobs as can start now, and short ones: a tool that comes back gets the next piece at once.
+local function pieceForTools(left, name, want, parts, part, plan)
+  local tools = parts
+  for tool, need in pairs(plan.steps.kept) do tools = math.min(tools, math.floor((left[tool] or 0) / need)) end
+  local per = patterns[name][1].count
+  local runs = math.ceil(math.ceil(want / per) / math.max(1, tools))
+  runs = math.min(runs, math.floor(TOOL_RUNS * part / per / math.max(1, plan.runs)), math.floor(cfg.batch / per))
+  return math.max(1, runs) * per
 end
 
 -- Ingredients the plan takes from the stock. Things it makes on the way do not count as
@@ -373,10 +436,15 @@ local function schedule(me)
     local item = queue[1]
     local name, key, running = item.name, item.key, lanes[item.key]
     local usable = item.order and free + cfg.freeCpus or free -- the CPUs kept for the player are for orders too
-    local want, plan, missing = affordable(left, name, pieceFor(name, item.want, math.max(1, math.ceil(usable / #queue))))
+    local parts = math.max(1, math.ceil(usable / #queue))
+    local want, plan, missing = affordable(left, name, pieceFor(name, item.want, parts))
+    if want and next(plan.steps.kept) then
+      want, plan, missing = affordable(left, name, pieceForTools(left, name, item.want, parts, want, plan))
+    end
     local over = true -- nothing more to do for this item now
     if not want then
-      if not running then setState(key, plan.steps.held and "rezerwa" or "brak skladn.", colours.red, missing) end
+      if not running then setState(key, plan.steps.held and "rezerwa" or "brak skladn.", colours.red, missing)
+      else for tool in pairs(missing) do if toolNames[tool] and state[key] then state[key].tool = tool end end end
     elseif not cfg.on then
       if not running then setState(key, "pauza", colours.lightGrey) end
     elseif usable <= 0 then
@@ -385,7 +453,7 @@ local function schedule(me)
       local job, err = me.craftItem({ name = name, count = want })
       if job then
         local used = usedBy(plan, left)
-        pending[job.getId()] = { name = name, amount = want, job = job, at = os.clock(), used = used, order = item.order }
+        pending[job.getId()] = { name = name, amount = want, job = job, at = os.clock(), used = used, tools = plan.steps.kept, order = item.order }
         take(used)
         if item.order then
           item.order.sent = item.order.sent + want

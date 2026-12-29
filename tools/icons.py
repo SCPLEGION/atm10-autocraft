@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """icons.py MINECRAFT_DIR CLIENT_JAR OUT_DIR [namespace:item ...]
-Draws 16x16 inventory icons of all items from the mod files, for panel.lua on a ComputerCraft computer.
-OUT/<ns>.idx: "\npath offset\n" lines; OUT/<ns>.bin at offset: n, n*(r,g,b), 256 colour numbers (0 = clear).
+Draws 48x48 inventory icons of all items from the mod files, for panel.lua on a ComputerCraft computer.
+OUT/<ns>.idx: "\npath offset\n" lines; OUT/<ns>.bin at offset: length (2 bytes, big endian), PNG file.
 With item names it only writes a preview, preview.png. Run it again after adding mods."""
-import sys, os, io, re, json, glob, zipfile, functools, hashlib, multiprocessing as mp
+import struct, sys, os, io, re, json, glob, zipfile, functools, hashlib, multiprocessing as mp
 import numpy as np
 from PIL import Image
 
 MC, CLIENT, OUT = sys.argv[1:4]
-S, TILE = 48, (0x1C, 0x25, 0x31)
+S, TILE = 96, (0x17, 0x20, 0x2C) # drawn twice as big, for smooth edges
 WANT = re.compile(r'^assets/([^/]+)/(models/.+\.json|textures/.+\.png)$')
 
 def sources():
@@ -221,19 +221,15 @@ def icon(ns, path):
                     t = tex_of(f['textures'], ref)
                     if t is not None: img = flat([t]); break
                 else: return None
-    k = S // 16
-    img = img.reshape(16, k, 16, k, 4).mean((1, 3))
     if img[..., 3].max() < .1: return None
+    img = img.reshape(48, 2, 48, 2, 4).mean((1, 3))
+    img[..., :3] /= np.maximum(img[..., 3:4], 1e-3)
     return img
 def pack(img):
-    al = img[..., 3:4]
-    rgb = np.clip((img[..., :3] + (1 - al) * np.array(TILE) / 255) * 255 + .5, 0, 255).astype(np.uint8)
-    q = Image.fromarray(rgb).quantize(56, method=Image.MEDIANCUT, dither=Image.Dither.NONE)
-    idx = np.asarray(q); used = sorted(set(idx[al[..., 0] > .1].tolist()))
-    pal = q.getpalette(); new = np.zeros(256, np.uint8)
-    for i, u in enumerate(used): new[u] = i + 1
-    out = np.where(al[..., 0] > .1, new[idx], 0).astype(np.uint8)
-    return bytes([len(used)]) + b''.join(bytes(pal[u * 3:u * 3 + 3]) for u in used) + out.tobytes()
+    im = Image.fromarray(np.clip(img * 255 + .5, 0, 255).astype(np.uint8), 'RGBA')
+    im = im.quantize(64, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
+    out = io.BytesIO(); im.save(out, 'PNG', optimize=True)
+    return struct.pack('>H', out.tell()) + out.getvalue()
 
 def work(job):
     ns, names = job
@@ -253,9 +249,8 @@ def main():
         for i, name in enumerate(sys.argv[4:]):
             img = icon(*split(name))
             if img is None: print('none', name); continue
-            b = pack(img); n = b[0]; pal = [TILE] + [tuple(b[1 + j * 3:4 + j * 3]) for j in range(n)]
-            im = Image.new('RGB', (16, 16)); im.putdata([pal[c] for c in b[1 + 3 * n:]])
-            sheet.paste(im.resize((64, 64), Image.NEAREST), (i % 12 * 68, i // 12 * 68))
+            im = Image.open(io.BytesIO(pack(img)[2:])).convert('RGBA')
+            sheet.paste(im, (i % 12 * 68, i // 12 * 68), im)
         sheet.save('preview.png'); return
     items = {}
     for p in WHERE:
@@ -263,7 +258,7 @@ def main():
         if m: items.setdefault(m[1], []).append(m[2])
     jobs = [(ns, l[i:i + 200]) for ns, l in items.items() for i in range(0, len(l), 200)]
     done, bad = {}, 0
-    with mp.get_context('fork').Pool(12) as pool:
+    with mp.get_context('fork').Pool(max(2, mp.cpu_count() - 4)) as pool:
         for ns, out, b in pool.imap_unordered(work, jobs):
             done.setdefault(ns, []).extend(out); bad += b
     os.makedirs(OUT, exist_ok=True); size = 0

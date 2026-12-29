@@ -6,10 +6,10 @@ local head = "local REFILL, SCAN, PATTERN_SCAN = 90, 5, 60 local function save()
 local tail = [[ return { sched = function(me) markStarted() readStock(me) readCpus(me) checkPending() schedule(me) end, readPatterns = readPatterns, settle = settle, addOrder = addOrder, cancelOrder = cancelOrder,
   state = state, pending = pending, msg = function() return message end } ]]
 local function world(cfg, items, pats, ncpu)
-  local W = { cpus = {}, calls = {}, ids = 0 }
+  local W = { cpus = {}, calls = {}, ids = 0, items = items }
   for i = 1, ncpu do W.cpus[i] = { isBusy = false } end
   W.me = {
-    getItems = function() local l = {} for n, c in pairs(items) do l[#l+1] = { name = n, count = c } end return l end,
+    getItems = function() local l = {} for n, c in pairs(items) do l[#l+1] = { name = n, count = c, tags = W.tags and W.tags[n] } end return l end,
     getCraftableItems = function() return {} end, getFluids = function() return {} end, getChemicals = function() return {} end,
     getCraftingCPUs = function() return W.cpus end, getPatterns = function() return pats end,
     craftItem = function(r) W.ids = W.ids + 1
@@ -42,9 +42,38 @@ W.a.sched(W.me) local sum = 0 for _, j in ipairs(W.calls) do sum = sum + j.count
 eq("never plans the same ingredients twice", sum <= 100 and sum > 60, true) print("     " .. show(W))
 W = world(cfg{ { name = "dust", target = 512 } }, { ore = 999, dust = 470 }, { dust }, 6) W.a.sched(W.me) eq("above 90% nothing happens", #W.calls, 0)
 W = world(cfg{ { name = "sup", target = 128 } }, { inf = 9999, crystal = 1 }, { pat("sup", 1, { "tert", 4 }, { "crystal", 1, true }), pat("tert", 1, { "inf", 4 }, { "crystal", 1, true }) }, 6)
-W.a.sched(W.me) eq("one shared crystal: one job, all levels", show(W), "sup32")
+W.a.sched(W.me) eq("one shared crystal: one job, all levels", show(W), "sup120")
 W = world(cfg{ { name = "sup", target = 128 } }, { inf = 9999, crystal = 3 }, { pat("sup", 1, { "tert", 4 }, { "crystal", 1, true }), pat("tert", 1, { "inf", 4 }, { "crystal", 1, true }) }, 6)
-W.a.sched(W.me) eq("three crystals: three jobs", #W.calls, 3)
+W.a.sched(W.me) eq("three crystals: three even jobs", show(W), "sup43 sup43 sup42")
+-- the whole essence chain: 85 crafts for one, two crystals, 71 missing
+local function essence(crystals, want, extra) local X = { "crystal", 1, true }
+  local l = { pat("sup", 1, { "imp", 4 }, X), pat("imp", 1, { "tert", 4 }, X), pat("tert", 1, { "pru", 4 }, X), pat("pru", 1, { "inf", 4 }, X), extra }
+  return world(cfg{ { name = "sup", target = want } }, { inf = 99999, crystal = crystals }, l, 6) end
+W = essence(2, 71) W.a.sched(W.me) eq("two crystals: two short, even jobs", show(W), "sup7 sup7")
+eq("says what it waits for", W.a.state.sup.tool, "crystal")
+for _, j in ipairs(W.calls) do W.start(j) end W.items.crystal = 0 W.a.sched(W.me) eq("no crystal, no new job", #W.calls, 2)
+W.finish(W.calls[1]) W.items.crystal = 1 W.a.sched(W.me) eq("the free crystal goes on", show(W), "sup7 sup7 sup7")
+local rounds = 0 while (W.items.sup or 0) < 71 and rounds < 50 do rounds = rounds + 1
+  local running = {} for _, j in ipairs(W.calls) do if not j.started then W.start(j) end if not j.done then running[#running + 1] = j end end
+  for _, j in ipairs(running) do W.finish(j) end W.items.crystal = 2 W.a.sched(W.me) end
+eq("exactly what was missing", W.items.sup, 71)
+W = essence(2, 6) W.a.sched(W.me) eq("small amounts are shared too", show(W), "sup3 sup3")
+-- as in the game: the patterns name the ordinary crystal, the network holds Master ones, only the tag links them
+local function real(masters, want)
+  local tag = { ["minecraft:item/myst:infusion_crystals"] = true, ["minecraft:item/c:enchantables"] = true }
+  local l, names = {}, { "myst:inf", "myst:prud", "myst:tert", "myst:imp", "myst:sup" }
+  for i = 2, 5 do l[#l + 1] = pat(names[i], 1, { names[i - 1], 4 }, { "myst:crystal", 1, true }) l[#l].inputs[2].primaryInput.tags = tag end
+  l[#l + 1] = pat("myst:crystal", 1, { "myst:inf", 4 })
+  local w = world(cfg{ { name = "myst:sup", target = want } }, { ["myst:inf"] = 99999, ["myst:master"] = masters, ["c:sword"] = 1 }, l, 6)
+  w.tags = { ["myst:master"] = tag, ["c:sword"] = { ["minecraft:item/c:enchantables"] = true } }
+  w.a.readPatterns(w.me)
+  return w end
+W = real(4, 62) W.a.sched(W.me) eq("free Master crystals are used", show(W), "myst:sup7 myst:sup7 myst:sup7 myst:sup7")
+for _, j in ipairs(W.calls) do W.start(j) end W.items["myst:master"] = 0 W.a.sched(W.me) eq("all Masters busy: waits, makes no ordinary one", #W.calls, 4)
+eq("waits for the Master", W.a.state["myst:sup"].tool, "myst:master")
+W = real(1, 62) W.a.sched(W.me) eq("one Master, one job", show(W), "myst:sup7")
+W = real(0, 62) W.a.sched(W.me) eq("no Master at all: makes an ordinary one", show(W), "myst:sup7")
+W = essence(1, 71, pat("crystal", 1, { "inf", 1 })) W.a.sched(W.me) eq("does not make crystals by itself while one works", show(W), "sup7")
 W = world(cfg{ { name = "dust", target = 512 } }, { ore = 9999 }, { dust }, 6)
 W.cpus[1].isBusy, W.cpus[1].craftingJob = true, { quantity = 64, resource = { name = "dust" } }
 W.a.sched(W.me) sum = 0 for _, j in ipairs(W.calls) do sum = sum + j.count end
