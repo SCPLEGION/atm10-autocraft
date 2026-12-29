@@ -1209,8 +1209,22 @@ local function sharpest(bw, bh)
   end
 end
 local attached -- "columns x rows" the resolution was chosen for
+-- desktop.lua, when it runs, gives this panel a window: a GPU of its own, with its own name in the events
+local desk, era
+local function findDesk()
+  local now = _G.legionDesk
+  if now and os.clock() - now.beat > 5 then now = nil end -- it was stopped
+  if now ~= desk or now and now.era ~= era then desk, era, gpuName = now, now and now.era, nil end -- a new era: it cleared the memory
+  return desk
+end
 local function attach()
-  if not (gpuName and peripheral.isPresent(gpuName)) then
+  if desk then
+    if not gpuName then
+      gpu, gpuName = desk.connect()
+      attached, W = nil, nil
+      dropPictures()
+    end
+  elseif not (gpuName and peripheral.isPresent(gpuName)) then
     gpu = peripheral.find("tm_gpu")
     gpuName = gpu and peripheral.getName(gpu)
     attached, W = nil, nil
@@ -1231,10 +1245,11 @@ local function attach()
   return true
 end
 local function show()
-  if not attach() then return end
+  if findDesk() and gpuName and not desk.visible() then return end
+  if not attach() or desk and not desk.visible() then return end
   if not sharp and fs.exists("/panel64.lua") then error("OLD", 0) end
   local ok, err = pcall(draw)
-  if not ok and tostring(err):find("VRAM") then -- full: start again with empty memory
+  if not ok and (tostring(err):find("VRAM") or tostring(err):find("Invalid reference")) then -- full, or cleared by someone: start again with empty memory
     dropPictures()
     pcall(function() gpu.clearVRAM() end)
     ok, err = pcall(draw)
@@ -1317,6 +1332,7 @@ local function run()
   while true do
     local e, a, b, c, d = os.pullEvent()
     local redraw = true
+    if desk and type(e) == "string" and e:find("^tm_") and a ~= gpuName then e = "" end -- for another window
     if e == "timer" and a == timer then
       tick = tick + 1
       if tick % 5 == 0 and gpu then pcall(gpu.refreshSize) end -- the monitor may have grown

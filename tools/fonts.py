@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""fonts.py REGULAR.ttf BOLD.ttf OUT_DIR
-Turns two fonts into smooth bitmaps for panel.lua: OUT/<r|b><size>.fnt.
+"""fonts.py REGULAR.ttf BOLD.ttf OUT_DIR [MONO.ttf]
+Turns fonts into smooth bitmaps for panel.lua and desktop.lua: OUT/<r|b|m><size>.fnt; m is for the desktop's terminal and editor.
 File: line height, ascent, count (2 bytes); per glyph: code point (2), width, height, x+64, y, advance; then width*height alpha bytes."""
 import sys, os, struct
 from PIL import Image, ImageDraw, ImageFont
 SIZES = [12, 13, 14, 16, 18, 20, 22, 24, 28, 32, 36, 44, 56]
 CHARS = ''.join(map(chr, range(33, 127))) + 'ąćęłńóśźżĄĆĘŁŃÓŚŹŻ×·…–→←↑↓✓°§•éüöäß−'
 os.makedirs(sys.argv[3], exist_ok=True)
-for face, path in (('r', sys.argv[1]), ('b', sys.argv[2])):
-    for size in SIZES:
+for face, path in zip('rbm', sys.argv[1:3] + sys.argv[4:5]):
+    for size in SIZES if face != 'm' else [14, 16, 18, 20, 24]:
         f = ImageFont.truetype(path, size)
         asc, desc = f.getmetrics()
         glyphs = []

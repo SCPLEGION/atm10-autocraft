@@ -419,7 +419,8 @@
       global.aeMachines.clear()
       Object.keys(machines).forEach(tag => global.aeMachines.put(tag, true))
     }
-    if (Item.of(request.item).isEmpty()) return { ok: false, error: 'no recipe' }
+    // Item.of throws past the try below for an unknown id, and the request would repeat every tick
+    if (!Item.exists(String(request.item)) || Item.of(request.item).isEmpty()) return { ok: false, error: 'no recipe' }
     let item = keyOf(request.item)
     if (!item || String(item.getId()) != String(request.item)) return { ok: false, error: 'no recipe' }
     let work = resolver(net, server, providers)

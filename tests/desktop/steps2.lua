@@ -1,0 +1,10 @@
+local E = ... -- autocraft's panel in a window: the real panel.lua is started next to the desktop
+E.run(1000)
+E.eq("panel waits", E.desk().visible(), false)
+E.touch(70, 60) E.run(1500) E.shot("autocraft") E.eq("panel visible", E.desk().visible(), true)
+E.touch(100, 200) E.run(700) E.shot("autocraft2")
+E.desk().test.open("calc") E.run(700) E.shot("autocraft_i_kalkulator") E.type("5+5=") E.run(200)
+E.touch(1160, 18) E.run(300)
+for i = 1, 3 do E.desk().test.open("system") E.run(300) end E.eq("one system window", #E.desk().test.wins, 3)
+E.toasts()
+E.say(#E.desk().test.wins)

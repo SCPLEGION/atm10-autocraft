@@ -2,3 +2,12 @@
 __pycache__/
 preview.png
 /computer/fonts/
+/tests/desktop/film.mkv
+/tests/desktop/f0.jpg
+/tests/desktop/out/
+/tests/desktop/png/
+/tests/desktop/rom/
+/tests/desktop/root/
+config.json
+login.json
+desktop.cfg

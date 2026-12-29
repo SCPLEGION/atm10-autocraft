@@ -1,0 +1,11 @@
+[Unit]
+Description=Filmy z Jellyfina dla pulpitu w ATM10 (ComputerCraft)
+
+[Service]
+ExecStart=/usr/bin/python3 %h/.local/share/atm10-desktop/server.py
+Environment=PYTHONDONTWRITEBYTECODE=1
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
